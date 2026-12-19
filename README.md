@@ -91,6 +91,50 @@ async for event in get_streaming_response(
 `company_tool` exposes only `question`; its bound company ID stays private. Tools
 return `ToolCallResult`; async generators may yield `EvalEvent` updates first.
 
+## Instructions and system messages
+
+`get_response` and `get_structured_response` accept an optional `instructions`
+string in addition to `input`, and forward it on every tool-call follow-up and
+retry.
+
+To verify how providers handle `instructions` alongside multiple
+`role="system"` messages, each model was tested with the following yellow-balls
+probe (every subset of `{1, 5, 7, 11}` has a unique sum: all four = `24`,
+both system messages + user = `13`, `instructions` + user = `16`, last system
+only + user = `12`):
+
+```text
+instructions: We put 11 yellow balls in the bag.
+system:       We have put 3 red balls, 2 blue balls, and 1 yellow ball in the bag.
+user:         We put 5 yellow balls in the bag. How many yellow balls are in the bag in total? Add up all yellow balls from every message and reply with just the breakdown and total.
+system:       We add 7 more yellow balls in the bag.
+```
+
+| Provider (model tested) | Multiple `role="system"` | `instructions` | `instructions` + `system` messages | Answer (observed breakdown) |
+| --- | --- | --- | --- | --- |
+| OpenAI direct (`gpt-5.4`) | Yes (`13`) | Yes (`16`) | Yes (prepended) | `24` (`11 + 1 + 5 + 7`) |
+| OpenAI via OpenRouter (`openai/gpt-5.4`) | Yes (`13`) | Yes (`16`) | Yes (prepended) | `24` (`11 + 1 + 5 + 7`) |
+| Meta via OpenRouter (`meta-llama/llama-4-maverick`) | Yes (`13`) | Yes (`16`) | Yes (prepended) | `24` (`11 + 1 + 5 + 7`) |
+| DeepSeek via OpenRouter (`deepseek/deepseek-v4.1-flash`) | Yes (`13`) | Yes (`16`) | Yes (prepended) | `24` (`11 + 1 + 5 + 7`) |
+| xAI Grok via OpenRouter (`x-ai/grok-4.5`) | Yes (`13`) | Yes (`16`) | Yes (prepended) | `24` (`11 + 1 + 5 + 7`) |
+| Gemini via OpenRouter (`google/gemini-3-flash-preview`) | Yes (`13`, hoisted) | Yes (`16`) | Yes (hoisted before `user`) | `24` (`11 + 1 + 7 + 5`) |
+| Anthropic via OpenRouter (`anthropic/claude-sonnet-4.6`) | Yes (`13`, hoisted) | Yes (`16`) | Yes (hoisted before `user`) | `24` (`11 + 1 + 7 + 5`) |
+| MiniMax via OpenRouter (`minimax/minimax-m2.7`) | Yes (`13`, hoisted) | Yes (`16`) | Yes (hoisted before `user`) | `24` (`11 + 1 + 7 + 5`) |
+| Gemini direct (`gemini-3-flash-preview`, OpenAI-compat) | No (`12` via `/chat/completions`, keeps last `system` only) | No (`404` on `/responses`) | No (`404` on `/responses`) | `12` (`7 + 5` on `/chat/completions`) |
+
+Notes:
+
+- OpenAI, Meta, DeepSeek and xAI Grok preserve the exact interleaved order
+  (`instructions` → first `system` → `user` → second `system`).
+- Gemini, Anthropic and MiniMax on OpenRouter keep every message, but hoist
+  `instructions` and all `role="system"` messages ahead of `user`
+  (`11 → 1 → 7 → 5`).
+- Google's direct OpenAI-compatible endpoint
+  (`https://generativelanguage.googleapis.com/v1beta/openai/`) does not expose
+  the `/responses` endpoint (`404`), and on `/chat/completions` it overwrites
+  earlier `role="system"` messages with the last one (dropping the `1` yellow
+  ball and returning `7 + 5 = 12`, both when interleaved and when consecutive).
+
 ## Publishing a new version
 
 The [release workflow](.github/workflows/release.yml) publishes version tags to

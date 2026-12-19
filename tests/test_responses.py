@@ -44,9 +44,9 @@ class StructuredAnswer(BaseModel):
     value: str
 
 
-def _get_model(*, provider: str = "openai") -> AIModel:
+def _get_model(*, provider: str = "openai", name: str = "test-model") -> AIModel:
     return AIModel(
-        name="test-model",
+        name=name,
         api_key="secret",
         input_tokens_cost_usd=0,
         input_tokens_cached_cost_usd=0,
@@ -134,6 +134,35 @@ class MockCompletions:
     async def create(self, **kwargs) -> MockStream:
         self.calls.append(kwargs)
         return self.streams.pop(0)
+
+
+class MockResponses:
+    def __init__(self, responses: list[Response]):
+        self.responses = responses.copy()
+        self.calls: list[dict[str, Any]] = []
+
+    async def create(self, **kwargs) -> Response:
+        self.calls.append(kwargs)
+        return self.responses.pop(0)
+
+
+def _response_json(
+    output: list[dict[str, Any]],
+    *,
+    response_id: str = "response-1",
+    model: str = "test-model",
+) -> dict[str, Any]:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": 0,
+        "model": model,
+        "status": "completed",
+        "output": output,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
 
 
 class MockClient:
@@ -346,17 +375,7 @@ async def test_openrouter_response_tool_calls_reuse_session_id():
         usage=None,
     )
     second_response = Response.model_construct(output=[], usage=None)
-
-    class MockResponses:
-        def __init__(self):
-            self.responses = [first_response, second_response]
-            self.calls: list[dict[str, Any]] = []
-
-        async def create(self, **kwargs) -> Response:
-            self.calls.append(kwargs)
-            return self.responses.pop(0)
-
-    responses = MockResponses()
+    responses = MockResponses([first_response, second_response])
     client = type("Client", (), {"responses": responses})()
 
     events = [
@@ -619,17 +638,7 @@ async def test_structured_response_parses_answer_not_commentary(
             ]
         return httpx2.Response(
             200,
-            json={
-                "id": f"response-{len(requests)}",
-                "object": "response",
-                "created_at": 0,
-                "model": "test-model",
-                "status": "completed",
-                "output": output,
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-            },
+            json=_response_json(output, response_id=f"response-{len(requests)}"),
         )
 
     async with AsyncOpenAI(
@@ -660,12 +669,8 @@ async def test_structured_response_parses_answer_not_commentary(
 async def test_structured_response_raises_for_invalid_answer(
     text: str, phase: str | None
 ):
-    response = {
-        "id": "response-1",
-        "object": "response",
-        "created_at": 0,
-        "model": "test-model",
-        "output": [
+    response = _response_json(
+        [
             {
                 "type": "message",
                 "id": "answer",
@@ -674,11 +679,8 @@ async def test_structured_response_raises_for_invalid_answer(
                 "phase": phase,
                 "content": [{"type": "output_text", "text": text, "annotations": []}],
             }
-        ],
-        "parallel_tool_calls": True,
-        "tool_choice": "auto",
-        "tools": [],
-    }
+        ]
+    )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json=response)
@@ -702,3 +704,162 @@ async def test_structured_response_raises_for_invalid_answer(
                 pass
 
     assert history == [{"role": "user", "content": "Summarize."}]
+
+
+async def test_response_forwards_instructions_across_tool_calls():
+    first_response = Response.model_construct(
+        output=[
+            ResponseFunctionToolCall(
+                arguments='{"question":"hello"}',
+                call_id="call-1",
+                name="answer",
+                type="function_call",
+            )
+        ],
+        usage=None,
+    )
+    second_response = Response.model_construct(output=[], usage=None)
+    responses = MockResponses([first_response, second_response])
+    client = type("Client", (), {"responses": responses})()
+
+    events = [
+        event
+        async for event in get_response(
+            ai_model=_get_model(),
+            input=[{"role": "user", "content": "hello"}],
+            tools=[answer],
+            client=cast(Any, client),
+            reasoning_effort=None,
+            prompt_cache_key=SESSION_ID,
+            instructions="Follow system instructions.",
+        )
+    ]
+
+    assert events[-1] == (second_response, 0)
+    assert [call["instructions"] for call in responses.calls] == [
+        "Follow system instructions.",
+        "Follow system instructions.",
+    ]
+
+
+async def test_structured_response_forwards_instructions_across_tool_calls():
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            output = [
+                {
+                    "type": "function_call",
+                    "id": "fc-1",
+                    "call_id": "call-1",
+                    "name": "answer",
+                    "arguments": '{"question":"hello"}',
+                    "status": "completed",
+                }
+            ]
+        else:
+            output = [
+                {
+                    "type": "message",
+                    "id": "answer",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": '{"value":"done"}',
+                            "annotations": [],
+                        }
+                    ],
+                }
+            ]
+        return httpx2.Response(
+            200,
+            json=_response_json(output, response_id=f"response-{len(requests)}"),
+        )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_structured_response(
+                ai_model=_get_model(),
+                input=[{"role": "user", "content": "hello"}],
+                tools=[answer],
+                text_format=StructuredAnswer,
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+                instructions="Be concise.",
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    response, _spend = events[-1]
+    assert response.output_parsed == StructuredAnswer(value="done")
+    assert [payload["instructions"] for payload in requests] == [
+        "Be concise.",
+        "Be concise.",
+    ]
+
+
+async def test_structured_text_response_forwards_instructions_on_retry():
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        text = "Not JSON" if len(requests) == 1 else '{"value":"retried"}'
+        output = [
+            {
+                "type": "message",
+                "id": f"msg-{len(requests)}",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": text,
+                        "annotations": [],
+                    }
+                ],
+            }
+        ]
+        return httpx2.Response(
+            200,
+            json=_response_json(
+                output,
+                response_id=f"response-{len(requests)}",
+                model="deepseek/deepseek-r1",
+            ),
+        )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_structured_response(
+                ai_model=_get_model(provider="openrouter", name="deepseek/deepseek-r1"),
+                input=[{"role": "user", "content": "hello"}],
+                tools=[],
+                text_format=StructuredAnswer,
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+                instructions="Use JSON.",
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    response, _spend = events[-1]
+    assert response.output_parsed == StructuredAnswer(value="retried")
+    assert [payload["instructions"] for payload in requests] == [
+        "Use JSON.",
+        "Use JSON.",
+    ]

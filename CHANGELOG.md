@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 - 2026-12-19
+
+### Added
+
+- Added optional `instructions` parameter to `get_response` and `get_structured_response`, forwarded across tool-call follow-ups and structured-output retries.
+- Documented provider behavior for `instructions` and multiple `role="system"` messages in `README.md`.
+
 ## 0.2.0 - 2026-10-08
 
 ### Breaking

@@ -857,6 +857,7 @@ async def get_response(
     client: AsyncOpenAI,
     reasoning_effort: Optional[str],
     prompt_cache_key: str,
+    instructions: Optional[str] = None,
     spend: float = 0,
     max_spend: float = 100,
 ) -> AsyncGenerator[EvalEvent | Tuple[Response, float], None]:
@@ -864,6 +865,7 @@ async def get_response(
         model=ai_model.name,
         tools=[_get_response_tools_definition(tool) for tool in tools],
         input=input,
+        instructions=instructions,
         store=False,
         parallel_tool_calls=True,
         prompt_cache_key=prompt_cache_key,
@@ -930,6 +932,7 @@ async def get_response(
                 client=client,
                 reasoning_effort=reasoning_effort,
                 prompt_cache_key=prompt_cache_key,
+                instructions=instructions,
             )
         ) as next_response:
             async for event in next_response:
@@ -948,6 +951,7 @@ async def _get_structured_text_response(
     client: AsyncOpenAI,
     reasoning_effort: Optional[str],
     prompt_cache_key: str,
+    instructions: Optional[str],
     spend: float,
     max_spend: float,
 ) -> AsyncGenerator[
@@ -966,6 +970,7 @@ async def _get_structured_text_response(
             client=client,
             reasoning_effort=reasoning_effort,
             prompt_cache_key=prompt_cache_key,
+            instructions=instructions,
         )
     ) as response_events:
         async for event in response_events:
@@ -1000,6 +1005,7 @@ async def _get_structured_text_response(
                         client=client,
                         reasoning_effort=reasoning_effort,
                         prompt_cache_key=prompt_cache_key,
+                        instructions=instructions,
                     )
                 ) as retry_events:
                     async for retry_event in retry_events:
@@ -1025,6 +1031,7 @@ async def get_structured_response(
     client: AsyncOpenAI,
     reasoning_effort: Optional[str],
     prompt_cache_key: str,
+    instructions: Optional[str] = None,
     spend: float = 0,
     max_spend: float = 100,
 ) -> AsyncGenerator[
@@ -1054,6 +1061,7 @@ async def get_structured_response(
                 client=client,
                 reasoning_effort=reasoning_effort,
                 prompt_cache_key=prompt_cache_key,
+                instructions=instructions,
             )
         ) as text_response:
             async for event in text_response:
@@ -1064,6 +1072,7 @@ async def get_structured_response(
         model=ai_model.name,
         tools=[_get_response_tools_definition(tool) for tool in tools],
         input=input,
+        instructions=instructions,
         store=False,
         parallel_tool_calls=True,
         text_format=text_format,
@@ -1132,6 +1141,7 @@ async def get_structured_response(
                 reasoning_effort=reasoning_effort,
                 text_format=text_format,
                 prompt_cache_key=prompt_cache_key,
+                instructions=instructions,
             )
         ) as next_response:
             async for event in next_response:
