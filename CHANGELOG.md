@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.2 - 2026-12-20
+
+### Added
+
+- Allowed provider-hosted cloud tool dicts (e.g. `{"type": "web_search"}`, `{"type": "openrouter:web_search"}`) alongside Python callables in `tools` via the exported `Tool` type.
+- Wired up `number_of_web_searches` billing in `get_response`, `get_structured_response`, and `get_streaming_response` (using OpenRouter's `server_tool_use_details.web_search_requests` and OpenAI's `web_search_call` items).
+
+### Fixed
+
+- Guarded `get_abs_cost` when `number_of_web_searches` is non-zero and `AIModel.web_search_cost_usd` is `None`.
+
 ## 0.2.1 - 2026-12-19
 
 ### Added

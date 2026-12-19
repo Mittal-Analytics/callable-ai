@@ -56,7 +56,7 @@ def get_abs_cost(
         if input_tokens <= cutoff:
             ai_model = lower_token_ai_model
 
-    if number_of_web_searches:
+    if number_of_web_searches and ai_model.web_search_cost_inr is not None:
         web_search_cost = number_of_web_searches * ai_model.web_search_cost_inr / 1000
     else:
         web_search_cost = 0

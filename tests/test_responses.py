@@ -44,7 +44,13 @@ class StructuredAnswer(BaseModel):
     value: str
 
 
-def _get_model(*, provider: str = "openai", name: str = "test-model") -> AIModel:
+def _get_model(
+    *,
+    provider: str = "openai",
+    name: str = "test-model",
+    web_search_cost_usd: float | None = None,
+    usd_to_inr_rate: float = 100,
+) -> AIModel:
     return AIModel(
         name=name,
         api_key="secret",
@@ -54,6 +60,8 @@ def _get_model(*, provider: str = "openai", name: str = "test-model") -> AIModel
         output_tokens_cost_usd=0,
         output_tokens_reasoning_cost_usd=0,
         provider=provider,
+        web_search_cost_usd=web_search_cost_usd,
+        usd_to_inr_rate=usd_to_inr_rate,
     )
 
 
@@ -151,8 +159,9 @@ def _response_json(
     *,
     response_id: str = "response-1",
     model: str = "test-model",
+    usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    body: dict[str, Any] = {
         "id": response_id,
         "object": "response",
         "created_at": 0,
@@ -162,6 +171,20 @@ def _response_json(
         "parallel_tool_calls": True,
         "tool_choice": "auto",
         "tools": [],
+    }
+    if usage is not None:
+        body["usage"] = usage
+    return body
+
+
+def _zero_usage(**extra: Any) -> dict[str, Any]:
+    return {
+        "input_tokens": 0,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": 0,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 0,
+        **extra,
     }
 
 
@@ -863,3 +886,255 @@ async def test_structured_text_response_forwards_instructions_on_retry():
         "Use JSON.",
         "Use JSON.",
     ]
+
+
+async def test_response_forwards_hosted_tool_dicts_and_bills_openai_web_searches():
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            output = [
+                {
+                    "id": "ws-1",
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": {"type": "search", "query": "python release"},
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc-1",
+                    "call_id": "call-1",
+                    "name": "answer",
+                    "arguments": '{"question":"hello"}',
+                    "status": "completed",
+                },
+            ]
+        else:
+            output = [
+                {
+                    "type": "message",
+                    "id": "msg-2",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {"type": "output_text", "text": "done", "annotations": []}
+                    ],
+                }
+            ]
+        return httpx2.Response(
+            200,
+            json=_response_json(
+                output, response_id=f"response-{len(requests)}", usage=_zero_usage()
+            ),
+        )
+
+    hosted_search = {"type": "web_search", "search_context_size": "low"}
+    model = _get_model(web_search_cost_usd=10, usd_to_inr_rate=100)
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_response(
+                ai_model=model,
+                input=[{"role": "user", "content": "search and answer"}],
+                tools=[hosted_search, answer],
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    response, spend = events[-1]
+    assert response.output_text == "done"
+    assert spend == 1.0
+    assert requests[0]["tools"][0] == hosted_search
+    assert requests[0]["tools"][1]["name"] == "answer"
+    assert requests[1]["tools"][0] == hosted_search
+
+
+async def test_response_bills_openrouter_server_tool_web_searches_once():
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            # OpenRouter can emit an unbilled search item on a client tool-call turn.
+            output = [
+                {
+                    "id": "st-1",
+                    "type": "openrouter:web_search",
+                    "status": "completed",
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc-1",
+                    "call_id": "call-1",
+                    "name": "answer",
+                    "arguments": '{"question":"hello"}',
+                    "status": "completed",
+                },
+            ]
+            usage = _zero_usage()
+        else:
+            output = [
+                {
+                    "id": "st-2",
+                    "type": "openrouter:web_search",
+                    "status": "completed",
+                },
+                {
+                    "type": "message",
+                    "id": "msg-2",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {"type": "output_text", "text": "done", "annotations": []}
+                    ],
+                },
+            ]
+            usage = _zero_usage(server_tool_use_details={"web_search_requests": 2})
+        return httpx2.Response(
+            200,
+            json=_response_json(
+                output, response_id=f"response-{len(requests)}", usage=usage
+            ),
+        )
+
+    model = _get_model(
+        provider="openrouter", web_search_cost_usd=10, usd_to_inr_rate=100
+    )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_response(
+                ai_model=model,
+                input=[{"role": "user", "content": "search and answer"}],
+                tools=[{"type": "openrouter:web_search"}, answer],
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    _response, spend = events[-1]
+    assert spend == 2.0
+
+
+async def test_structured_response_forwards_hosted_tools_and_bills_web_searches():
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        return httpx2.Response(
+            200,
+            json=_response_json(
+                [
+                    {
+                        "id": "ws-1",
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "search", "query": "python release"},
+                    },
+                    {
+                        "type": "message",
+                        "id": "answer",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '{"value":"3.15"}',
+                                "annotations": [],
+                            }
+                        ],
+                    },
+                ],
+                usage=_zero_usage(),
+            ),
+        )
+
+    hosted_search = {"type": "web_search"}
+    model = _get_model(web_search_cost_usd=10, usd_to_inr_rate=100)
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_structured_response(
+                ai_model=model,
+                input=[{"role": "user", "content": "latest python?"}],
+                tools=[hosted_search, answer],
+                text_format=StructuredAnswer,
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    response, spend = events[-1]
+    assert response.output_parsed == StructuredAnswer(value="3.15")
+    assert spend == 1.0
+    assert requests[0]["tools"][0] == hosted_search
+    assert requests[0]["tools"][1]["name"] == "answer"
+
+
+async def test_stream_forwards_hosted_tool_dicts_and_bills_web_searches(monkeypatch):
+    first = _get_chat_chunk(
+        tool_calls=[_get_tool_call("answer", '{"question":"hello"}')]
+    )
+    final = _get_chat_chunk(content="done")
+    final.usage = CompletionUsage.model_validate(
+        {
+            "completion_tokens": 0,
+            "prompt_tokens": 0,
+            "total_tokens": 0,
+            "server_tool_use_details": {"web_search_requests": 2},
+        }
+    )
+    client = MockClient([MockStream([first]), MockStream([final])])
+    monkeypatch.setattr("callable_ai.responses.get_client", lambda _model: client)
+    hosted_search = {"type": "openrouter:web_search"}
+
+    chunks = [
+        chunk
+        async for chunk in get_streaming_response(
+            ai_model=_get_model(
+                provider="openrouter", web_search_cost_usd=10, usd_to_inr_rate=100
+            ),
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[hosted_search, answer],
+            reasoning_effort=None,
+            prompt_cache_key=SESSION_ID,
+        )
+    ]
+
+    assert client.chat.completions.calls[0]["tools"][0] == hosted_search
+    assert client.chat.completions.calls[0]["tools"][1]["function"]["name"] == "answer"
+    assert chunks[-1] == {
+        "id": "response-1",
+        "model": "test-model",
+        "usage": {
+            "completion_tokens": 0,
+            "prompt_tokens": 0,
+            "total_tokens": 0,
+            "server_tool_use_details": {"web_search_requests": 2},
+        },
+        "cost": 2.0,
+        "number_of_web_searches": 2,
+    }

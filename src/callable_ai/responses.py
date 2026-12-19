@@ -3,7 +3,7 @@ import inspect
 import json
 import logging
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
 from enum import Enum
 from itertools import groupby
@@ -44,6 +44,7 @@ from openai.types.responses import (
     Response,
     ResponseFunctionToolCall,
     ResponseInputParam,
+    ToolParam,
 )
 from openai.types.responses.response_output_text_param import (
     AnnotationURLCitation,
@@ -120,6 +121,7 @@ ToolFunctionResult: TypeAlias = (
     | AsyncIterator[EvalEvent | ToolCallResult]
 )
 ToolFunction: TypeAlias = Callable[..., ToolFunctionResult]
+Tool: TypeAlias = ToolFunction | ToolParam | Mapping[str, Any]
 ToolCall: TypeAlias = Tuple[ToolFunction, Dict[str, Any]]
 
 
@@ -209,7 +211,11 @@ def _parse_docs(docs):
     return {"function_docs": function_description, "arguments": arguments}
 
 
-def _get_tools_definition(function: ToolFunction) -> ChatCompletionFunctionToolParam:
+def _get_tools_definition(function: Tool) -> ChatCompletionFunctionToolParam:
+    # Mappings represent provider-hosted cloud tools (e.g. web search); forward as-is.
+    if isinstance(function, Mapping):
+        return cast(ChatCompletionFunctionToolParam, function)
+
     sig = inspect.signature(function)
     description = _parse_docs(function.__doc__)
     parameters = {
@@ -273,7 +279,11 @@ def _get_tools_definition(function: ToolFunction) -> ChatCompletionFunctionToolP
     return tool_definition
 
 
-def _get_response_tools_definition(tool: ToolFunction) -> FunctionToolParam:
+def _get_response_tools_definition(tool: Tool) -> ToolParam:
+    # Mappings represent provider-hosted cloud tools (e.g. web search); forward as-is.
+    if isinstance(tool, Mapping):
+        return cast(ToolParam, tool)
+
     tool_def = _get_tools_definition(tool)
     return FunctionToolParam(
         type="function",
@@ -289,11 +299,24 @@ async def gen_error(msg) -> ToolCallResult:
     return {"content": msg}
 
 
+def _get_callable_tools(
+    tools: Optional[Sequence[Tool]],
+) -> Dict[str, ToolFunction]:
+    if not tools:
+        return {}
+    return {
+        getattr(tool, "__name__"): tool
+        for tool in tools
+        # Skip mapping entries: they are provider-hosted cloud tools, not local callables.
+        if not isinstance(tool, Mapping)
+    }
+
+
 def _parse_tool_call(
-    tools: Optional[List[ToolFunction]],
+    tools: Optional[Sequence[Tool]],
     tool_call: ChatCompletionMessageFunctionToolCallParam,
 ) -> ToolCall:
-    available = {tool.__name__: tool for tool in tools} if tools else {}  # type: ignore
+    available = _get_callable_tools(tools)
     name = tool_call["function"]["name"]
     if name not in available:
         function = gen_error
@@ -578,7 +601,7 @@ def repair_message_history(messages: Messages) -> bool:
 async def _process_tool_calls(
     *,
     messages: Messages,
-    tools: List[ToolFunction],
+    tools: Sequence[Tool],
     pending_tool_calls: List[ChoiceDeltaToolCall],
     spend: float,
     max_spend: float,
@@ -654,7 +677,7 @@ async def get_streaming_response(
     *,
     ai_model: AIModel,
     messages: Messages,
-    tools: List[ToolFunction],
+    tools: Sequence[Tool],
     reasoning_effort: Optional[str],
     prompt_cache_key: str,
     spend: float = 0,
@@ -710,12 +733,21 @@ async def get_streaming_response(
                         if isinstance(chunk.usage, CompletionUsage)
                         else chunk.usage,
                     )
+                    number_of_web_searches = (
+                        _get_openrouter_web_searches_count(usage) or 0
+                    )
                     usage_details = UsageDetails(
                         id=chunk.id,
                         model=chunk.model,
                         usage=usage,
-                        cost=get_abs_cost(usage, ai_model=ai_model),
+                        cost=get_abs_cost(
+                            usage,
+                            ai_model=ai_model,
+                            number_of_web_searches=number_of_web_searches,
+                        ),
                     )
+                    if number_of_web_searches:
+                        usage_details["number_of_web_searches"] = number_of_web_searches
                 if chunk.choices:
                     delta = chunk.choices[0].delta
                     if delta.content:
@@ -791,11 +823,54 @@ async def get_streaming_response(
         await client.close()
 
 
+def _get_openrouter_web_searches_count(usage: Any) -> Optional[int]:
+    """Read billed web search count from provider usage metadata, if present.
+
+    OpenRouter attaches ``server_tool_use_details.web_search_requests`` to both
+    dict and Pydantic usage objects. Returns ``None`` when the field is absent.
+    """
+    server_tool_use = (
+        usage.get("server_tool_use_details")
+        if isinstance(usage, Mapping)
+        else getattr(usage, "server_tool_use_details", None)
+    )
+    if server_tool_use is None:
+        return None
+    web_search_requests = (
+        server_tool_use.get("web_search_requests")
+        if isinstance(server_tool_use, Mapping)
+        else getattr(server_tool_use, "web_search_requests", None)
+    )
+    return web_search_requests if isinstance(web_search_requests, int) else None
+
+
+def _count_web_searches(response: Response, *, ai_model: AIModel) -> int:
+    if ai_model.provider == "openrouter":
+        return _get_openrouter_web_searches_count(response.usage) or 0
+
+    # OpenAI Responses API omits search counts from usage; count output items instead.
+    return sum(
+        1
+        for item in response.output
+        if getattr(item, "type", None) == "web_search_call"
+    )
+
+
+def _get_response_cost(response: Response, *, ai_model: AIModel) -> float:
+    if not response.usage:
+        return 0
+    return get_abs_cost(
+        parse_responses_usage(response.usage),
+        ai_model=ai_model,
+        number_of_web_searches=_count_web_searches(response, ai_model=ai_model),
+    )
+
+
 def _parse_responses_tool_call(
-    tools: Optional[List[ToolFunction]],
+    tools: Optional[Sequence[Tool]],
     tool_call: ResponseFunctionToolCall,
 ) -> ToolCall:
-    available = {tool.__name__: tool for tool in tools} if tools else {}  # type: ignore
+    available = _get_callable_tools(tools)
     name = tool_call.name
     if name not in available:
         function = gen_error
@@ -853,7 +928,7 @@ async def get_response(
     *,
     ai_model: AIModel,
     input: ResponseInputParam,
-    tools: List[ToolFunction],
+    tools: Sequence[Tool],
     client: AsyncOpenAI,
     reasoning_effort: Optional[str],
     prompt_cache_key: str,
@@ -880,11 +955,7 @@ async def get_response(
 
     # Extend the existing message history instead of replacing its list.
     input.extend(cast(ResponseInputParam, response.output))
-    spend += (
-        get_abs_cost(parse_responses_usage(response.usage), ai_model=ai_model)
-        if response.usage
-        else 0
-    )
+    spend += _get_response_cost(response, ai_model=ai_model)
 
     response_tool_calls = [
         item for item in response.output if isinstance(item, ResponseFunctionToolCall)
@@ -946,7 +1017,7 @@ async def _get_structured_text_response(
     *,
     ai_model: AIModel,
     input: ResponseInputParam,
-    tools: List[ToolFunction],
+    tools: Sequence[Tool],
     text_format: type[PydanticModel],
     client: AsyncOpenAI,
     reasoning_effort: Optional[str],
@@ -1026,7 +1097,7 @@ async def get_structured_response(
     *,
     ai_model: AIModel,
     input: ResponseInputParam,
-    tools: List[ToolFunction],
+    tools: Sequence[Tool],
     text_format: type[PydanticModel],
     client: AsyncOpenAI,
     reasoning_effort: Optional[str],
@@ -1088,11 +1159,7 @@ async def get_structured_response(
 
     # Extend the existing message history instead of replacing its list.
     input.extend(cast(ResponseInputParam, response.output))
-    spend += (
-        get_abs_cost(parse_responses_usage(response.usage), ai_model=ai_model)
-        if response.usage
-        else 0
-    )
+    spend += _get_response_cost(response, ai_model=ai_model)
 
     response_tool_calls = [
         item for item in response.output if isinstance(item, ResponseFunctionToolCall)

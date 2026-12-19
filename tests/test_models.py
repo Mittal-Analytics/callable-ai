@@ -131,3 +131,17 @@ def test_responses_usage_reads_openrouter_cache_writes():
         "cached_tokens": 0,
         "cache_write_tokens": 14411,
     }
+
+
+def test_cost_bills_web_searches_and_ignores_missing_price():
+    usage: OpenRouterCompletionUsage = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+
+    priced_model = get_model(web_search_cost_usd=10, usd_to_inr_rate=100)
+    assert get_abs_cost(usage, priced_model, number_of_web_searches=2) == 2.0
+
+    unpriced_model = get_model(web_search_cost_usd=None, usd_to_inr_rate=100)
+    assert get_abs_cost(usage, unpriced_model, number_of_web_searches=2) == 0
