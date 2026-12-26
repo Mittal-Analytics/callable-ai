@@ -20,6 +20,7 @@ class AIModel:
     web_search_cost_usd: float | None = None
     lower_token_count_cost: tuple[int, "AIModel"] | None = None
     openrouter_providers: list[str] | None = None
+    supports_responses_api: bool = True
     usd_to_inr_rate: float = USD_TO_INR_RATE
 
     @property

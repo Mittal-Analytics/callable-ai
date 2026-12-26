@@ -50,6 +50,7 @@ def _get_model(
     name: str = "test-model",
     web_search_cost_usd: float | None = None,
     usd_to_inr_rate: float = 100,
+    supports_responses_api: bool = True,
 ) -> AIModel:
     return AIModel(
         name=name,
@@ -61,6 +62,7 @@ def _get_model(
         output_tokens_reasoning_cost_usd=0,
         provider=provider,
         web_search_cost_usd=web_search_cost_usd,
+        supports_responses_api=supports_responses_api,
         usd_to_inr_rate=usd_to_inr_rate,
     )
 
@@ -1138,3 +1140,263 @@ async def test_stream_forwards_hosted_tool_dicts_and_bills_web_searches(monkeypa
         "cost": 2.0,
         "number_of_web_searches": 2,
     }
+
+
+async def test_response_translates_to_chat_completions_when_responses_api_unsupported():
+    requests: list[tuple[str, dict[str, Any]]] = []
+    thought_signature = {"google": {"thought_signature": "sig-1"}}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append((request.url.path, payload))
+        if len(requests) == 1:
+            message: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "answer",
+                            "arguments": '{"question":"hello"}',
+                        },
+                        "extra_content": thought_signature,
+                    }
+                ],
+            }
+            # 300k hidden thinking tokens: total (1.5M) - prompt (1M) - completion (200k).
+            usage = {
+                "prompt_tokens": 1_000_000,
+                "completion_tokens": 200_000,
+                "total_tokens": 1_500_000,
+            }
+        else:
+            message = {"role": "assistant", "content": "Done!"}
+            usage = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            }
+        return httpx2.Response(
+            200,
+            json={
+                "id": f"chatcmpl-{len(requests)}",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gemini-4-neon",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                "usage": usage,
+            },
+        )
+
+    model = AIModel(
+        name="gemini-4-neon",
+        api_key="test",
+        provider="google",
+        supports_responses_api=False,
+        input_tokens_cost_usd=1,
+        input_tokens_cached_cost_usd=0.1,
+        input_tokens_cache_write_cost_usd=1,
+        output_tokens_cost_usd=2,
+        output_tokens_reasoning_cost_usd=4,
+        usd_to_inr_rate=100,
+    )
+    history: ResponseInputParam = [
+        {"role": "system", "content": "System 1."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Look at this."},
+                {
+                    "type": "input_image",
+                    "image_url": "https://example.com/a.png",
+                    "detail": "auto",
+                },
+            ],
+        },
+        {"role": "system", "content": "System 2."},
+    ]
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_response(
+                ai_model=model,
+                input=history,
+                tools=[answer],
+                client=client,
+                reasoning_effort="low",
+                prompt_cache_key=SESSION_ID,
+                instructions="Top instruction.",
+                max_spend=500,
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    response, spend = events[-1]
+    assert response.output_text == "Done!"
+    # 1M input ($1) + 200k answer ($0.40) + 300k hidden reasoning ($1.20) = $2.60 = ₹260.
+    assert spend == 260.0
+
+    assert [path for path, _ in requests] == [
+        "/v1/chat/completions",
+        "/v1/chat/completions",
+    ]
+    first_payload = requests[0][1]
+    assert "store" not in first_payload
+    assert "prompt_cache_key" not in first_payload
+    assert first_payload["reasoning_effort"] == "low"
+    assert first_payload["messages"] == [
+        {"role": "system", "content": "Top instruction.\n\nSystem 1.\n\nSystem 2."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Look at this."},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "https://example.com/a.png",
+                        "detail": "auto",
+                    },
+                },
+            ],
+        },
+    ]
+
+    # Turn 2 must preserve Gemini's thought_signature on the assistant tool call.
+    second_messages = requests[1][1]["messages"]
+    assert second_messages[2] == {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "answer", "arguments": '{"question":"hello"}'},
+                "extra_content": thought_signature,
+            }
+        ],
+    }
+    assert second_messages[3] == {
+        "role": "tool",
+        "tool_call_id": "call-1",
+        "content": "hello",
+    }
+
+
+async def test_structured_response_translates_to_chat_completions_parse():
+    requests: list[tuple[str, dict[str, Any]]] = []
+    thought_signature = {"google": {"thought_signature": "sig-2"}}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append((request.url.path, payload))
+        assert payload["response_format"]["type"] == "json_schema"
+        if len(requests) == 1:
+            message: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "answer",
+                            "arguments": '{"question":"hello"}',
+                        },
+                        "extra_content": thought_signature,
+                    }
+                ],
+            }
+        else:
+            message = {"role": "assistant", "content": '{"value":"parsed via chat"}'}
+        return httpx2.Response(
+            200,
+            json={
+                "id": f"chatcmpl-{len(requests)}",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gemini-4-neon",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            },
+        )
+
+    model = _get_model(
+        provider="google", name="gemini-4-neon", supports_responses_api=False
+    )
+    history: ResponseInputParam = [{"role": "user", "content": "Answer structurally."}]
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_structured_response(
+                ai_model=model,
+                input=history,
+                tools=[answer],
+                text_format=StructuredAnswer,
+                client=client,
+                reasoning_effort="low",
+                prompt_cache_key=SESSION_ID,
+                instructions="Return JSON.",
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    response, _spend = events[-1]
+    assert response.output_parsed == StructuredAnswer(value="parsed via chat")
+    assert [path for path, _ in requests] == [
+        "/v1/chat/completions",
+        "/v1/chat/completions",
+    ]
+    assert requests[1][1]["messages"][2]["tool_calls"][0]["extra_content"] == (
+        thought_signature
+    )
+
+
+async def test_structured_response_chat_completions_raises_for_invalid_json():
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gemini-4-neon",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Not JSON"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    history: ResponseInputParam = [{"role": "user", "content": "Summarize."}]
+    model = _get_model(
+        provider="google", name="gemini-4-neon", supports_responses_api=False
+    )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        with pytest.raises(ValidationError):
+            async for _ in get_structured_response(
+                ai_model=model,
+                input=history,
+                tools=[],
+                text_format=StructuredAnswer,
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+            ):
+                pass
+
+    assert history == [{"role": "user", "content": "Summarize."}]

@@ -51,7 +51,7 @@ from openai.types.responses.response_output_text_param import (
 )
 from pydantic import BaseModel, ValidationError
 
-from callable_ai import compatibility
+from callable_ai import compatibility, completions
 from callable_ai.costing import get_abs_cost, parse_responses_usage
 from callable_ai.models import AIModel
 from callable_ai.openrouter import (
@@ -673,6 +673,24 @@ async def _process_tool_calls(
         raise
 
 
+def _get_chat_options(
+    ai_model: AIModel,
+    *,
+    reasoning_effort: Optional[str],
+    prompt_cache_key: str,
+) -> Dict[str, Any]:
+    options = get_model_options(
+        ai_model,
+        reasoning_effort=reasoning_effort,
+        prompt_cache_key=prompt_cache_key,
+    )
+    # Google's OpenAI-compatible API rejects these OpenAI request fields.
+    if ai_model.provider != "google":
+        options["store"] = False
+        options["prompt_cache_key"] = prompt_cache_key
+    return options
+
+
 async def get_streaming_response(
     *,
     ai_model: AIModel,
@@ -684,15 +702,11 @@ async def get_streaming_response(
     max_spend: float = 100,
 ) -> AsyncGenerator[StreamingResponseChunk, None]:
     client = get_client(ai_model)
-    options = get_model_options(
+    options = _get_chat_options(
         ai_model,
         reasoning_effort=reasoning_effort,
         prompt_cache_key=prompt_cache_key,
     )
-    # Google's OpenAI-compatible API rejects these OpenAI request fields.
-    if ai_model.provider != "google":
-        options["store"] = False
-        options["prompt_cache_key"] = prompt_cache_key
     tool_definitions = [_get_tools_definition(tool) for tool in tools]
 
     async def reply(
@@ -936,22 +950,39 @@ async def get_response(
     spend: float = 0,
     max_spend: float = 100,
 ) -> AsyncGenerator[EvalEvent | Tuple[Response, float], None]:
-    response = await client.responses.create(
-        model=ai_model.name,
-        tools=[_get_response_tools_definition(tool) for tool in tools],
-        input=input,
-        instructions=instructions,
-        store=False,
-        parallel_tool_calls=True,
-        prompt_cache_key=prompt_cache_key,
-        **_get_responses_options(
-            get_model_options(
-                ai_model,
-                reasoning_effort,
-                prompt_cache_key=prompt_cache_key,
-            )
-        ),
-    )
+    if ai_model.supports_responses_api:
+        response = await client.responses.create(
+            model=ai_model.name,
+            tools=[_get_response_tools_definition(tool) for tool in tools],
+            input=input,
+            instructions=instructions,
+            store=False,
+            parallel_tool_calls=True,
+            prompt_cache_key=prompt_cache_key,
+            **_get_responses_options(
+                get_model_options(
+                    ai_model,
+                    reasoning_effort,
+                    prompt_cache_key=prompt_cache_key,
+                )
+            ),
+        )
+    else:
+        chat_options = _get_chat_options(
+            ai_model,
+            reasoning_effort=reasoning_effort,
+            prompt_cache_key=prompt_cache_key,
+        )
+        if tools:
+            chat_options["tools"] = [_get_tools_definition(tool) for tool in tools]
+        completion = await client.chat.completions.create(
+            model=ai_model.name,
+            messages=completions.response_input_to_chat_messages(
+                input, instructions=instructions
+            ),
+            **chat_options,
+        )
+        response = completions.chat_completion_to_response(completion)
 
     # Extend the existing message history instead of replacing its list.
     input.extend(cast(ResponseInputParam, response.output))
@@ -1139,23 +1170,43 @@ async def get_structured_response(
                 yield event
         return
 
-    response = await client.responses.parse(
-        model=ai_model.name,
-        tools=[_get_response_tools_definition(tool) for tool in tools],
-        input=input,
-        instructions=instructions,
-        store=False,
-        parallel_tool_calls=True,
-        text_format=text_format,
-        prompt_cache_key=prompt_cache_key,
-        **_get_responses_options(
-            get_model_options(
-                ai_model,
-                reasoning_effort,
-                prompt_cache_key=prompt_cache_key,
-            )
-        ),
-    )
+    if ai_model.supports_responses_api:
+        response = await client.responses.parse(
+            model=ai_model.name,
+            tools=[_get_response_tools_definition(tool) for tool in tools],
+            input=input,
+            instructions=instructions,
+            store=False,
+            parallel_tool_calls=True,
+            text_format=text_format,
+            prompt_cache_key=prompt_cache_key,
+            **_get_responses_options(
+                get_model_options(
+                    ai_model,
+                    reasoning_effort,
+                    prompt_cache_key=prompt_cache_key,
+                )
+            ),
+        )
+    else:
+        chat_options = _get_chat_options(
+            ai_model,
+            reasoning_effort=reasoning_effort,
+            prompt_cache_key=prompt_cache_key,
+        )
+        if tools:
+            chat_options["tools"] = [_get_tools_definition(tool) for tool in tools]
+        completion = await client.chat.completions.parse(
+            model=ai_model.name,
+            messages=completions.response_input_to_chat_messages(
+                input, instructions=instructions
+            ),
+            response_format=text_format,
+            **chat_options,
+        )
+        response = completions.chat_completion_to_parsed_response(
+            completion, text_format
+        )
 
     # Extend the existing message history instead of replacing its list.
     input.extend(cast(ResponseInputParam, response.output))
