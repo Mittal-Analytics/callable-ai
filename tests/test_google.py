@@ -365,3 +365,121 @@ async def test_google_rejects_unsupported_hosted_tool():
             client=cast(Any, client),
         ):
             pass
+
+
+async def test_google_response_unique_fallback_ids_across_tool_turns():
+    def tool_a(value: str) -> ToolCallResult:
+        """Run tool A.
+
+        Args:
+            - value: Input value.
+        """
+        return {"content": f"a:{value}"}
+
+    def tool_b(value: str) -> ToolCallResult:
+        """Run tool B.
+
+        Args:
+            - value: Input value.
+        """
+        return {"content": f"b:{value}"}
+
+    # Both turns omit FunctionCall.id (as Gemini 2.5 does).
+    turn1 = types.GenerateContentResponse(
+        response_id="resp-1",
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name="tool_a", args={"value": "1"}
+                            )
+                        )
+                    ],
+                ),
+            )
+        ],
+    )
+    turn2 = types.GenerateContentResponse(
+        response_id="resp-2",
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name="tool_b", args={"value": "2"}
+                            )
+                        )
+                    ],
+                ),
+            )
+        ],
+    )
+    turn3 = types.GenerateContentResponse(
+        response_id="resp-3",
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model", parts=[types.Part(text="All done.")]
+                ),
+            )
+        ],
+    )
+    client = MockGoogleClient([turn1, turn2, turn3])
+
+    events = [
+        event
+        async for event in google.get_response(
+            ai_model=_get_model(),
+            input=[{"role": "user", "content": "Run A then B."}],
+            tools=[tool_a, tool_b],
+            client=cast(Any, client),
+        )
+    ]
+
+    assert isinstance(events[-1], tuple)
+    assert events[-1][0].output_text == "All done."
+    # Turn 3 must replay both historical tool responses with their original names and id=None.
+    third_contents = client.models.calls[2]["contents"]
+    first_tool_resp = third_contents[2].parts[0].function_response
+    second_tool_resp = third_contents[4].parts[0].function_response
+    assert first_tool_resp.name == "tool_a"
+    assert first_tool_resp.id is None
+    assert first_tool_resp.response == {"result": "a:1"}
+    assert second_tool_resp.name == "tool_b"
+    assert second_tool_resp.id is None
+    assert second_tool_resp.response == {"result": "b:2"}
+
+
+async def test_google_response_maps_prompt_block_reason_to_content_filter():
+    blocked = types.GenerateContentResponse(
+        response_id="resp-blocked",
+        candidates=[],
+        prompt_feedback=types.GenerateContentResponsePromptFeedback(
+            block_reason=types.BlockedReason.SAFETY
+        ),
+    )
+    client = MockGoogleClient([blocked])
+
+    events = [
+        event
+        async for event in google.get_response(
+            ai_model=_get_model(),
+            input=[{"role": "user", "content": "Blocked prompt."}],
+            tools=[],
+            client=cast(Any, client),
+        )
+    ]
+
+    assert isinstance(events[-1], tuple)
+    response, _spend = events[-1]
+    assert response.status == "incomplete"
+    assert response.incomplete_details is not None
+    assert response.incomplete_details.reason == "content_filter"

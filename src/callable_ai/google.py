@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import mimetypes
+import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, List, Literal, Optional, Tuple, TypeVar, cast
@@ -144,13 +145,18 @@ def _response_input_to_google_contents(
 ) -> Tuple[Optional[str], List[types.Content]]:
     """Translate Responses API ``input`` + ``instructions`` into Gemini contents."""
     system_parts = [instructions] if instructions else []
-    call_names = {
-        call_id: name
-        for item in input
-        if _get(item, "type") == "function_call"
-        and isinstance(call_id := _get(item, "call_id"), str)
-        and isinstance(name := _get(item, "name"), str)
-    }
+    call_info: dict[str, Tuple[str, Optional[str]]] = {}
+    for item in input:
+        if _get(item, "type") == "function_call":
+            call_id = _get(item, "call_id")
+            name = _get(item, "name")
+            if isinstance(call_id, str) and isinstance(name, str):
+                # Synthetic fallback IDs (used when Gemini omits FunctionCall.id)
+                # should not be echoed back as Google function_response IDs.
+                google_id = (
+                    None if _get(item, "synthetic_call_id") else (call_id or None)
+                )
+                call_info[call_id] = (name, google_id)
 
     contents: List[types.Content] = []
     for item in input:
@@ -165,9 +171,10 @@ def _response_input_to_google_contents(
             )
         elif item_type == "function_call_output":
             call_id = _get(item, "call_id", "")
+            name, google_id = call_info.get(call_id, ("", call_id or None))
             part = types.Part.from_function_response(
-                id=call_id or None,
-                name=call_names.get(call_id, ""),
+                id=google_id,
+                name=name,
                 response={"result": _get(item, "output", "")},
             )
             _append_content(contents, "user", [part])
@@ -336,13 +343,20 @@ def _google_response_to_openai(
     """Convert a Gemini response to an OpenAI ``Response`` or ``ParsedResponse``."""
     response_id = google_response.response_id or "google-response"
     candidate = google_response.candidates[0] if google_response.candidates else None
+    block_reason = (
+        google_response.prompt_feedback.block_reason
+        if google_response.prompt_feedback
+        else None
+    )
     finish_reason = candidate.finish_reason if candidate else None
     if finish_reason == types.FinishReason.MAX_TOKENS:
         status, incomplete_details = (
             "incomplete",
             IncompleteDetails(reason="max_output_tokens"),
         )
-    elif finish_reason in _CONTENT_FILTER_FINISH_REASONS:
+    elif (
+        block_reason and block_reason != types.BlockedReason.BLOCKED_REASON_UNSPECIFIED
+    ) or finish_reason in _CONTENT_FILTER_FINISH_REASONS:
         status, incomplete_details = (
             "incomplete",
             IncompleteDetails(reason="content_filter"),
@@ -384,18 +398,17 @@ def _google_response_to_openai(
         elif part.function_call is not None:
             has_function_calls = True
             fc = part.function_call
-            output.append(
-                ResponseFunctionToolCall.model_validate(
-                    {
-                        "type": "function_call",
-                        "call_id": fc.id or f"call_{index}",
-                        "name": fc.name or "",
-                        "arguments": json.dumps(fc.args or {}),
-                        "status": "completed",
-                        "google_parts": next_google_parts(),
-                    }
-                )
-            )
+            item_data: dict[str, Any] = {
+                "type": "function_call",
+                "call_id": fc.id or f"call_{uuid.uuid4().hex}",
+                "name": fc.name or "",
+                "arguments": json.dumps(fc.args or {}),
+                "status": "completed",
+                "google_parts": next_google_parts(),
+            }
+            if not fc.id:
+                item_data["synthetic_call_id"] = True
+            output.append(ResponseFunctionToolCall.model_validate(item_data))
         elif part.text:
             text_chunks.append(part.text)
 
