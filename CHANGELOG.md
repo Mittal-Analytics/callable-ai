@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3 - 2026-12-27
+
+### Added
+
+- Added `callable_ai.google` (`google.get_client`, `google.get_response`, `google.get_structured_response`) backed by `google-genai` while accepting and returning OpenAI Responses API types, with automatic web-search tool translation, grounding citations, `thought_signature` preservation, prompt safety-block mapping, and thinking + search costing.
+
 ## 0.2.2 - 2026-12-20
 
 ### Added
