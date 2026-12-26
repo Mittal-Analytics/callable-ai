@@ -1400,3 +1400,136 @@ async def test_structured_response_chat_completions_raises_for_invalid_json():
                 pass
 
     assert history == [{"role": "user", "content": "Summarize."}]
+
+
+async def test_chat_fallback_preserves_openrouter_web_search_billing_and_incomplete_status():
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Truncated..."},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "server_tool_use_details": {"web_search_requests": 2},
+                },
+            },
+        )
+
+    model = _get_model(
+        provider="openrouter",
+        web_search_cost_usd=10,
+        usd_to_inr_rate=100,
+        supports_responses_api=False,
+    )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_response(
+                ai_model=model,
+                input=[{"role": "user", "content": "Search."}],
+                tools=[{"type": "openrouter:web_search"}],
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+            )
+        ]
+
+    assert isinstance(events[-1], tuple)
+    response, spend = events[-1]
+    assert spend == 2.0
+    assert response.status == "incomplete"
+    assert response.incomplete_details is not None
+    assert response.incomplete_details.reason == "max_output_tokens"
+
+
+async def test_chat_fallback_preserves_refusals_in_output_and_history():
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "refusal": "Cannot help with that.",
+            }
+        else:
+            message = {"role": "assistant", "content": '{"value":"ok"}'}
+        return httpx2.Response(
+            200,
+            json={
+                "id": f"chatcmpl-{len(requests)}",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gemini-4-neon",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            },
+        )
+
+    model = _get_model(
+        provider="google", name="gemini-4-neon", supports_responses_api=False
+    )
+    history: ResponseInputParam = [{"role": "user", "content": "Bad request."}]
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        events = [
+            event
+            async for event in get_structured_response(
+                ai_model=model,
+                input=history,
+                tools=[],
+                text_format=StructuredAnswer,
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+            )
+        ]
+        assert isinstance(events[-1], tuple)
+        first_response, _ = events[-1]
+        assert first_response.output_parsed is None
+        assert len(first_response.output) == 1
+        assert first_response.output[0].type == "message"
+        assert first_response.output[0].content[0].type == "refusal"
+        assert first_response.output[0].content[0].refusal == "Cannot help with that."
+
+        # Sending a follow-up turn preserves the refusal text in assistant history.
+        history.append({"role": "user", "content": "Try a safe request instead."})
+        follow_up = [
+            event
+            async for event in get_structured_response(
+                ai_model=model,
+                input=history,
+                tools=[],
+                text_format=StructuredAnswer,
+                client=client,
+                reasoning_effort=None,
+                prompt_cache_key=SESSION_ID,
+            )
+        ]
+
+    assert isinstance(follow_up[-1], tuple)
+    second_response, _ = follow_up[-1]
+    assert second_response.output_parsed == StructuredAnswer(value="ok")
+    assert requests[1]["messages"][1] == {
+        "role": "assistant",
+        "content": "Cannot help with that.",
+    }

@@ -1,6 +1,6 @@
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any, List, Optional, TypeVar, cast
+from typing import Any, List, Literal, Optional, Tuple, TypeVar, cast
 
 from openai.types.chat import (
     ChatCompletion,
@@ -14,6 +14,7 @@ from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseInputParam,
     ResponseOutputMessage,
+    ResponseOutputRefusal,
     ResponseOutputText,
     ResponseUsage,
 )
@@ -21,10 +22,7 @@ from openai.types.responses.parsed_response import (
     ParsedResponseOutputMessage,
     ParsedResponseOutputText,
 )
-from openai.types.responses.response_usage import (
-    InputTokensDetails,
-    OutputTokensDetails,
-)
+from openai.types.responses.response import IncompleteDetails
 from pydantic import BaseModel
 
 # Keeps the parsed response type tied to the Pydantic schema passed in.
@@ -46,6 +44,10 @@ def _extract_text(content: Any) -> str:
             text = _get(part, "text")
             if isinstance(text, str):
                 parts.append(text)
+            else:
+                refusal = _get(part, "refusal")
+                if isinstance(refusal, str):
+                    parts.append(refusal)
         return "".join(parts)
     return ""
 
@@ -165,16 +167,31 @@ def _completion_usage_to_response_usage(
         )
         output_tokens = usage.completion_tokens + reasoning_tokens
 
-    return ResponseUsage(
-        input_tokens=usage.prompt_tokens,
-        input_tokens_details=InputTokensDetails(
-            cached_tokens=cached_tokens,
-            cache_write_tokens=cache_write_tokens,
-        ),
-        output_tokens=output_tokens,
-        output_tokens_details=OutputTokensDetails(reasoning_tokens=reasoning_tokens),
-        total_tokens=usage.total_tokens,
-    )
+    data: dict[str, Any] = {
+        "input_tokens": usage.prompt_tokens,
+        "input_tokens_details": {
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": cache_write_tokens,
+        },
+        "output_tokens": output_tokens,
+        "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+        "total_tokens": usage.total_tokens,
+    }
+    server_tool_use = getattr(usage, "server_tool_use_details", None)
+    if server_tool_use is not None:
+        data["server_tool_use_details"] = server_tool_use
+    return ResponseUsage.model_validate(data)
+
+
+def _completion_status(
+    completion: ChatCompletion,
+) -> Tuple[Literal["completed", "incomplete"], Optional[IncompleteDetails]]:
+    finish_reason = completion.choices[0].finish_reason if completion.choices else None
+    if finish_reason == "length":
+        return "incomplete", IncompleteDetails(reason="max_output_tokens")
+    if finish_reason == "content_filter":
+        return "incomplete", IncompleteDetails(reason="content_filter")
+    return "completed", None
 
 
 def _completion_tool_calls_to_response_items(
@@ -201,22 +218,33 @@ def _completion_tool_calls_to_response_items(
 
 def chat_completion_to_response(completion: ChatCompletion) -> Response:
     """Translate a Chat Completions ``ChatCompletion`` into a Responses API ``Response``."""
+    status, incomplete_details = _completion_status(completion)
     output: List[Any] = []
     if completion.choices:
         message = completion.choices[0].message
+        content: List[Any] = []
         if message.content:
+            content.append(
+                ResponseOutputText(
+                    annotations=[],
+                    text=message.content,
+                    type="output_text",
+                )
+            )
+        if message.refusal:
+            content.append(
+                ResponseOutputRefusal(
+                    refusal=message.refusal,
+                    type="refusal",
+                )
+            )
+        if content:
             output.append(
                 ResponseOutputMessage(
                     id=completion.id,
-                    content=[
-                        ResponseOutputText(
-                            annotations=[],
-                            text=message.content,
-                            type="output_text",
-                        )
-                    ],
+                    content=content,
                     role="assistant",
-                    status="completed",
+                    status=status,
                     type="message",
                 )
             )
@@ -225,11 +253,12 @@ def chat_completion_to_response(completion: ChatCompletion) -> Response:
     return Response.model_construct(
         id=completion.id,
         created_at=float(completion.created),
+        incomplete_details=incomplete_details,
         model=completion.model,
         object="response",
         output=output,
         parallel_tool_calls=True,
-        status="completed",
+        status=status,
         tool_choice="auto",
         tools=[],
         usage=_completion_usage_to_response_usage(completion.usage),
@@ -241,23 +270,34 @@ def chat_completion_to_parsed_response(
     text_format: type[PydanticModel],
 ) -> ParsedResponse[PydanticModel]:
     """Translate a ``ParsedChatCompletion`` into a Responses API ``ParsedResponse``."""
+    status, incomplete_details = _completion_status(completion)
     output: List[Any] = []
     if completion.choices:
         message = completion.choices[0].message
+        content: List[Any] = []
         if message.content:
+            content.append(
+                ParsedResponseOutputText[PydanticModel](
+                    annotations=[],
+                    text=message.content,
+                    type="output_text",
+                    parsed=message.parsed,
+                )
+            )
+        if message.refusal:
+            content.append(
+                ResponseOutputRefusal(
+                    refusal=message.refusal,
+                    type="refusal",
+                )
+            )
+        if content:
             output.append(
                 ParsedResponseOutputMessage[PydanticModel](
                     id=completion.id,
-                    content=[
-                        ParsedResponseOutputText[PydanticModel](
-                            annotations=[],
-                            text=message.content,
-                            type="output_text",
-                            parsed=message.parsed,
-                        )
-                    ],
+                    content=content,
                     role="assistant",
-                    status="completed",
+                    status=status,
                     type="message",
                 )
             )
@@ -266,11 +306,12 @@ def chat_completion_to_parsed_response(
     return ParsedResponse[PydanticModel].model_construct(
         id=completion.id,
         created_at=float(completion.created),
+        incomplete_details=incomplete_details,
         model=completion.model,
         object="response",
         output=output,
         parallel_tool_calls=True,
-        status="completed",
+        status=status,
         tool_choice="auto",
         tools=[],
         usage=_completion_usage_to_response_usage(completion.usage),
