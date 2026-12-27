@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.4 - 2026-12-27
+
+### Fixed
+
+- Extracted `input_image` and `input_file` items in `function_call_output` into Gemini multimodal `FunctionResponsePart` payloads in `callable_ai.google` instead of serializing raw base64 text inside the JSON response.
+- Applied `AI_RESPONSE_TIMEOUT_SECONDS` and `model.extra_headers` via `HttpOptions` in `google.get_client`, and built static request config before creating the client to avoid leaking clients on invalid config.
+
+### Added
+
+- Added `input_file` support (and data-URI parameter handling such as `;charset=utf-8`) for `role="user"` messages in `callable_ai.google`.
+
+### Changed
+
+- Shared tool-call execution loop across `responses.py` and `google.py`, and widened `ToolCallResult["content"]` to accept structured multimodal output lists.
+
 ## 0.2.3 - 2026-12-27
 
 ### Added
