@@ -42,6 +42,7 @@ from openai.types.responses import (
     FunctionToolParam,
     ParsedResponse,
     Response,
+    ResponseFunctionCallOutputItemListParam,
     ResponseFunctionToolCall,
     ResponseInputParam,
     ToolParam,
@@ -111,7 +112,7 @@ class AnnotationToolCallURL(TypedDict):
 class ToolCallResult(TypedDict):
     usage_details: NotRequired[UsageDetails]
     annotations: NotRequired[List[AnnotationURLCitation | AnnotationToolCallURL]]
-    content: str
+    content: str | ResponseFunctionCallOutputItemListParam
 
 
 # Tools return one result directly or asynchronously, or stream progress first.
@@ -924,6 +925,46 @@ def _handle_tool_call_results(
     return total_spend
 
 
+async def _execute_response_tool_calls(
+    *,
+    input: ResponseInputParam,
+    tools: Sequence[Tool],
+    response_tool_calls: Sequence[ResponseFunctionToolCall],
+    spend: float,
+    max_spend: float,
+) -> AsyncGenerator[EvalEvent | float, None]:
+    """Execute Responses API tool calls, append outputs to ``input``, and yield new spend."""
+    tool_calls = [
+        _parse_responses_tool_call(tools, item) for item in response_tool_calls
+    ]
+    tool_call_ids = [item.call_id for item in response_tool_calls]
+    try:
+        for item in response_tool_calls:
+            yield EvalEvent(
+                type="dj_evals.event",
+                message=f"Tool call: {item.name}\n\n```json\n{item.arguments}\n```",
+            )
+
+        results: List[ToolCallResult | BaseException] = []
+        async with aclosing(
+            _call_tool_calls_with_events(tool_calls, spend=spend, max_spend=max_spend)
+        ) as tool_events:
+            async for event in tool_events:
+                if isinstance(event, list):
+                    results = event
+                else:
+                    yield event
+    except (asyncio.CancelledError, GeneratorExit):
+        # The caller may reuse this input after stopping the response.
+        _append_interrupted_response_tool_outputs(input, tool_call_ids)
+        raise
+
+    spend += _handle_tool_call_results(
+        input, tool_call_ids=tool_call_ids, tool_call_results=results
+    )
+    yield float(spend)
+
+
 async def get_response(
     *,
     ai_model: AIModel,
@@ -960,38 +1001,22 @@ async def get_response(
     response_tool_calls = [
         item for item in response.output if isinstance(item, ResponseFunctionToolCall)
     ]
-    tool_calls = [
-        _parse_responses_tool_call(tools, item) for item in response_tool_calls
-    ]
-    tool_call_ids = [item.call_id for item in response_tool_calls]
 
-    if tool_calls:
-        try:
-            for item in response_tool_calls:
-                yield EvalEvent(
-                    type="dj_evals.event",
-                    message=f"Tool call: {item.name}\n\n```json\n{item.arguments}\n```",
-                )
-
-            results: List[ToolCallResult | BaseException] = []
-            async with aclosing(
-                _call_tool_calls_with_events(
-                    tool_calls, spend=spend, max_spend=max_spend
-                )
-            ) as tool_events:
-                async for event in tool_events:
-                    if isinstance(event, list):
-                        results = event
-                    else:
-                        yield event
-        except (asyncio.CancelledError, GeneratorExit):
-            # The caller may reuse this input after stopping the response.
-            _append_interrupted_response_tool_outputs(input, tool_call_ids)
-            raise
-
-        spend += _handle_tool_call_results(
-            input, tool_call_ids=tool_call_ids, tool_call_results=results
-        )
+    if response_tool_calls:
+        async with aclosing(
+            _execute_response_tool_calls(
+                input=input,
+                tools=tools,
+                response_tool_calls=response_tool_calls,
+                spend=spend,
+                max_spend=max_spend,
+            )
+        ) as tool_events:
+            async for event in tool_events:
+                if isinstance(event, (int, float)):
+                    spend = float(event)
+                else:
+                    yield event
 
         async with aclosing(
             get_response(
@@ -1164,38 +1189,22 @@ async def get_structured_response(
     response_tool_calls = [
         item for item in response.output if isinstance(item, ResponseFunctionToolCall)
     ]
-    tool_calls = [
-        _parse_responses_tool_call(tools, item) for item in response_tool_calls
-    ]
-    tool_call_ids = [item.call_id for item in response_tool_calls]
 
-    if tool_calls:
-        try:
-            for item in response_tool_calls:
-                yield EvalEvent(
-                    type="dj_evals.event",
-                    message=f"Tool call: {item.name}\n\n```json\n{item.arguments}\n```",
-                )
-
-            results: List[ToolCallResult | BaseException] = []
-            async with aclosing(
-                _call_tool_calls_with_events(
-                    tool_calls, spend=spend, max_spend=max_spend
-                )
-            ) as tool_events:
-                async for event in tool_events:
-                    if isinstance(event, list):
-                        results = event
-                    else:
-                        yield event
-        except (asyncio.CancelledError, GeneratorExit):
-            # The caller may reuse this input after stopping the response.
-            _append_interrupted_response_tool_outputs(input, tool_call_ids)
-            raise
-
-        spend += _handle_tool_call_results(
-            input, tool_call_ids=tool_call_ids, tool_call_results=results
-        )
+    if response_tool_calls:
+        async with aclosing(
+            _execute_response_tool_calls(
+                input=input,
+                tools=tools,
+                response_tool_calls=response_tool_calls,
+                spend=spend,
+                max_spend=max_spend,
+            )
+        ) as tool_events:
+            async for event in tool_events:
+                if isinstance(event, (int, float)):
+                    spend = float(event)
+                else:
+                    yield event
 
         async with aclosing(
             get_structured_response(
