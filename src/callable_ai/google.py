@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import json
 import logging
@@ -36,14 +35,11 @@ from pydantic import BaseModel
 from callable_ai.costing import get_abs_cost, parse_responses_usage
 from callable_ai.models import AIModel
 from callable_ai.responses import (
+    AI_RESPONSE_TIMEOUT_SECONDS,
     EvalEvent,
     Tool,
-    ToolCallResult,
-    _append_interrupted_response_tool_outputs,
-    _call_tool_calls_with_events,
+    _execute_response_tool_calls,
     _get_tools_definition,
-    _handle_tool_call_results,
-    _parse_responses_tool_call,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,7 +63,13 @@ _CONTENT_FILTER_FINISH_REASONS = {
 
 
 def get_client(model: AIModel) -> genai.Client:
-    return genai.Client(api_key=model.api_key)
+    return genai.Client(
+        api_key=model.api_key,
+        http_options=types.HttpOptions(
+            timeout=AI_RESPONSE_TIMEOUT_SECONDS * 1000,
+            headers=model.extra_headers,
+        ),
+    )
 
 
 def _get(item: Any, key: str, default: Any = None) -> Any:
@@ -90,17 +92,111 @@ def _extract_text(content: Any) -> str:
     )
 
 
-def _image_url_to_part(image_url: str) -> types.Part:
-    if image_url.startswith("data:") and ";base64," in image_url:
-        header, encoded = image_url.split(";base64,", maxsplit=1)
-        return types.Part.from_bytes(
-            data=base64.b64decode(encoded),
-            mime_type=header[5:] or "image/jpeg",
+def _parse_data_uri(uri: str, *, default_mime: str) -> Optional[Tuple[bytes, str]]:
+    if uri.startswith("data:") and ";base64," in uri:
+        header, encoded = uri.split(";base64,", maxsplit=1)
+        mime_type = header[5:].split(";", maxsplit=1)[0].strip() or default_mime
+        return base64.b64decode(encoded), mime_type
+    return None
+
+
+def _guess_mime(uri: str, *, default_mime: str) -> str:
+    return mimetypes.guess_type(uri.split("?", maxsplit=1)[0])[0] or default_mime
+
+
+def _parse_media_item(
+    item: Any,
+) -> Optional[Tuple[Optional[bytes], Optional[str], str, Optional[str]]]:
+    """Extract ``(bytes_data, uri, mime_type, display_name)`` from ``input_image``/``input_file``."""
+    item_type = _get(item, "type")
+    if (
+        item_type == "input_image"
+        and isinstance(url := _get(item, "image_url"), str)
+        and url
+    ):
+        if parsed := _parse_data_uri(url, default_mime="image/jpeg"):
+            return parsed[0], None, parsed[1], None
+        return None, url, _guess_mime(url, default_mime="image/jpeg"), None
+
+    if item_type == "input_file":
+        filename = _get(item, "filename")
+        display_name = filename if isinstance(filename, str) and filename else None
+        if isinstance(file_data := _get(item, "file_data"), str) and file_data:
+            default_mime = (
+                mimetypes.guess_type(display_name)[0] if display_name else None
+            ) or "application/octet-stream"
+            if parsed := _parse_data_uri(file_data, default_mime=default_mime):
+                return parsed[0], None, parsed[1], display_name
+            return base64.b64decode(file_data), None, default_mime, display_name
+        if isinstance(file_url := _get(item, "file_url"), str) and file_url:
+            mime_type = _guess_mime(file_url, default_mime="application/octet-stream")
+            return None, file_url, mime_type, display_name
+
+    return None
+
+
+def _function_output_to_part(
+    *,
+    id: Optional[str],
+    name: str,
+    output: Any,
+) -> types.Part:
+    """Convert a Responses API ``function_call_output`` into a Gemini function response.
+
+    Extracts multimodal items (``input_image``, ``input_file``) into Gemini's
+    ``FunctionResponsePart`` list so raw base64 payloads are never serialized as
+    text inside ``response``.
+    """
+    if isinstance(output, str) or not isinstance(output, Sequence):
+        return types.Part.from_function_response(
+            id=id, name=name, response={"result": output}
         )
-    mime_type = (
-        mimetypes.guess_type(image_url.split("?", maxsplit=1)[0])[0] or "image/jpeg"
+
+    text_parts: List[str] = []
+    media_parts: List[types.FunctionResponsePart] = []
+    other_items: List[Any] = []
+    for entry in output:
+        if media := _parse_media_item(entry):
+            data, uri, mime_type, display_name = media
+            if data is not None:
+                media_parts.append(
+                    types.FunctionResponsePart.from_bytes(
+                        data=data, mime_type=mime_type, display_name=display_name
+                    )
+                )
+            elif uri is not None:
+                media_parts.append(
+                    types.FunctionResponsePart.from_uri(
+                        file_uri=uri, mime_type=mime_type, display_name=display_name
+                    )
+                )
+        elif _get(entry, "type") in (
+            "input_text",
+            "output_text",
+            "text",
+        ) and isinstance(text := _get(entry, "text"), str):
+            text_parts.append(text)
+        else:
+            other_items.append(entry)
+
+    if not media_parts:
+        result: Any = (
+            "\n".join(text_parts) if text_parts and not other_items else output
+        )
+        return types.Part.from_function_response(
+            id=id, name=name, response={"result": result}
+        )
+
+    response: dict[str, Any] = {}
+    if text_parts:
+        response["result"] = "\n".join(text_parts)
+    if other_items:
+        response["items"] = other_items
+    if not response:
+        response["status"] = "ok"
+    return types.Part.from_function_response(
+        id=id, name=name, response=response, parts=media_parts
     )
-    return types.Part.from_uri(file_uri=image_url, mime_type=mime_type)
 
 
 def _user_content_to_parts(content: Any) -> List[types.Part]:
@@ -111,17 +207,16 @@ def _user_content_to_parts(content: Any) -> List[types.Part]:
 
     parts: List[types.Part] = []
     for item in content:
-        item_type = _get(item, "type")
-        if item_type in ("input_text", "output_text", "text") and (
+        if media := _parse_media_item(item):
+            data, uri, mime_type, _display_name = media
+            if data is not None:
+                parts.append(types.Part.from_bytes(data=data, mime_type=mime_type))
+            elif uri is not None:
+                parts.append(types.Part.from_uri(file_uri=uri, mime_type=mime_type))
+        elif _get(item, "type") in ("input_text", "output_text", "text") and (
             text := _get(item, "text")
         ):
             parts.append(types.Part.from_text(text=text))
-        elif (
-            item_type == "input_image"
-            and isinstance(url := _get(item, "image_url"), str)
-            and url
-        ):
-            parts.append(_image_url_to_part(url))
     return parts
 
 
@@ -172,10 +267,8 @@ def _response_input_to_google_contents(
         elif item_type == "function_call_output":
             call_id = _get(item, "call_id", "")
             name, google_id = call_info.get(call_id, ("", call_id or None))
-            part = types.Part.from_function_response(
-                id=google_id,
-                name=name,
-                response={"result": _get(item, "output", "")},
+            part = _function_output_to_part(
+                id=google_id, name=name, output=_get(item, "output", "")
             )
             _append_content(contents, "user", [part])
         elif (saved_parts := _get(item, "google_parts")) is not None:
@@ -209,7 +302,6 @@ def _response_input_to_google_contents(
 
 def _build_google_config(
     *,
-    system_instruction: Optional[str],
     tools: Sequence[Tool],
     reasoning_effort: Optional[str],
     text_format: Optional[type[BaseModel]] = None,
@@ -242,7 +334,6 @@ def _build_google_config(
 
     use_server_side_invocations = has_web_search and bool(declarations)
     config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
         tools=cast(Any, google_tools) or None,
         automatic_function_calling=(
             types.AutomaticFunctionCallingConfig(disable=True) if google_tools else None
@@ -487,6 +578,11 @@ async def _run_google_response(
     spend: float,
     max_spend: float,
 ) -> AsyncGenerator[EvalEvent | Tuple[Any, float], None]:
+    base_config, use_server_side_invocations = _build_google_config(
+        tools=tools,
+        reasoning_effort=reasoning_effort,
+        text_format=text_format,
+    )
     owns_client = client is None
     active_client = client or get_client(ai_model)
     try:
@@ -494,11 +590,8 @@ async def _run_google_response(
             system_instruction, contents = _response_input_to_google_contents(
                 input, instructions=instructions
             )
-            config, use_server_side_invocations = _build_google_config(
-                system_instruction=system_instruction,
-                tools=tools,
-                reasoning_effort=reasoning_effort,
-                text_format=text_format,
+            config = base_config.model_copy(
+                update={"system_instruction": system_instruction}
             )
             google_response = await active_client.aio.models.generate_content(
                 model=ai_model.name,
@@ -531,35 +624,20 @@ async def _run_google_response(
                 yield response, spend
                 return
 
-            tool_calls = [
-                _parse_responses_tool_call(tools, item) for item in response_tool_calls
-            ]
-            tool_call_ids = [item.call_id for item in response_tool_calls]
-            try:
-                for item in response_tool_calls:
-                    yield EvalEvent(
-                        type="dj_evals.event",
-                        message=f"Tool call: {item.name}\n\n```json\n{item.arguments}\n```",
-                    )
-
-                results: List[ToolCallResult | BaseException] = []
-                async with aclosing(
-                    _call_tool_calls_with_events(
-                        tool_calls, spend=spend, max_spend=max_spend
-                    )
-                ) as tool_events:
-                    async for event in tool_events:
-                        if isinstance(event, list):
-                            results = event
-                        else:
-                            yield event
-            except (asyncio.CancelledError, GeneratorExit):
-                _append_interrupted_response_tool_outputs(input, tool_call_ids)
-                raise
-
-            spend += _handle_tool_call_results(
-                input, tool_call_ids=tool_call_ids, tool_call_results=results
-            )
+            async with aclosing(
+                _execute_response_tool_calls(
+                    input=input,
+                    tools=tools,
+                    response_tool_calls=response_tool_calls,
+                    spend=spend,
+                    max_spend=max_spend,
+                )
+            ) as tool_events:
+                async for event in tool_events:
+                    if isinstance(event, (int, float)):
+                        spend = float(event)
+                    else:
+                        yield event
     finally:
         if owns_client:
             await active_client.aio.aclose()

@@ -483,3 +483,163 @@ async def test_google_response_maps_prompt_block_reason_to_content_filter():
     assert response.status == "incomplete"
     assert response.incomplete_details is not None
     assert response.incomplete_details.reason == "content_filter"
+
+
+async def test_google_response_sends_tool_output_images_as_multimodal_parts():
+    def load_image(path: str) -> ToolCallResult:
+        """Load an image file.
+
+        Args:
+            - path: Path to the image file.
+        """
+        return {
+            "content": [
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,aGVsbG8=",
+                }
+            ]
+        }
+
+    def load_bundle(name: str) -> ToolCallResult:
+        """Load text, an image URL, and a PDF file.
+
+        Args:
+            - name: Bundle name.
+        """
+        return {
+            "content": [
+                {"type": "input_text", "text": f"Bundle: {name}"},
+                {
+                    "type": "input_image",
+                    "image_url": "https://example.com/chart.webp",
+                },
+                {
+                    "type": "input_file",
+                    "file_data": "data:application/pdf;base64,cGRm",
+                    "filename": "report.pdf",
+                },
+            ]
+        }
+
+    turn1 = types.GenerateContentResponse(
+        response_id="resp-1",
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                id="fc-img",
+                                name="load_image",
+                                args={"path": "blog/assets/pic.png"},
+                            )
+                        ),
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                id="fc-bundle",
+                                name="load_bundle",
+                                args={"name": "q4"},
+                            )
+                        ),
+                    ],
+                ),
+            )
+        ],
+    )
+    turn2 = types.GenerateContentResponse(
+        response_id="resp-2",
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model", parts=[types.Part(text="Reviewed both.")]
+                ),
+            )
+        ],
+    )
+    client = MockGoogleClient([turn1, turn2])
+
+    events = [
+        event
+        async for event in google.get_response(
+            ai_model=_get_model(),
+            input=[{"role": "user", "content": "Inspect image and bundle."}],
+            tools=[load_image, load_bundle],
+            client=cast(Any, client),
+        )
+    ]
+
+    assert isinstance(events[-1], tuple)
+    assert events[-1][0].output_text == "Reviewed both."
+
+    tool_parts = client.models.calls[1]["contents"][2].parts
+    img_resp = tool_parts[0].function_response
+    assert img_resp.id == "fc-img"
+    assert img_resp.name == "load_image"
+    assert img_resp.response == {"status": "ok"}
+    assert len(img_resp.parts) == 1
+    assert img_resp.parts[0].inline_data.mime_type == "image/png"
+    assert img_resp.parts[0].inline_data.data == b"hello"
+
+    bundle_resp = tool_parts[1].function_response
+    assert bundle_resp.id == "fc-bundle"
+    assert bundle_resp.name == "load_bundle"
+    assert bundle_resp.response == {"result": "Bundle: q4"}
+    assert len(bundle_resp.parts) == 2
+    assert bundle_resp.parts[0].file_data.file_uri == "https://example.com/chart.webp"
+    assert bundle_resp.parts[0].file_data.mime_type == "image/webp"
+    assert bundle_resp.parts[1].inline_data.mime_type == "application/pdf"
+    assert bundle_resp.parts[1].inline_data.data == b"pdf"
+    assert bundle_resp.parts[1].inline_data.display_name == "report.pdf"
+
+
+async def test_google_user_message_supports_input_file_and_data_uri_params():
+    reply = types.GenerateContentResponse(
+        response_id="resp-1",
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model", parts=[types.Part(text="Got both.")]
+                ),
+            )
+        ],
+    )
+    client = MockGoogleClient([reply])
+
+    events = [
+        event
+        async for event in google.get_response(
+            ai_model=_get_model(),
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": "data:image/png;charset=utf-8;base64,aGVsbG8=",
+                            "detail": "auto",
+                        },
+                        {
+                            "type": "input_file",
+                            "file_data": "data:application/pdf;base64,cGRm",
+                            "filename": "doc.pdf",
+                        },
+                    ],
+                }
+            ],
+            tools=[],
+            client=cast(Any, client),
+        )
+    ]
+
+    assert isinstance(events[-1], tuple)
+    assert events[-1][0].output_text == "Got both."
+    user_parts = client.models.calls[0]["contents"][0].parts
+    assert user_parts[0].inline_data.mime_type == "image/png"
+    assert user_parts[0].inline_data.data == b"hello"
+    assert user_parts[1].inline_data.mime_type == "application/pdf"
+    assert user_parts[1].inline_data.data == b"pdf"
